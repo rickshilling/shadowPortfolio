@@ -469,3 +469,194 @@ def get_decay_rate(t1, t2, difference):
     d_solution = fsolve(equation, initial_guess)[0]
 
     return d_solution
+
+
+def find_worst_losses(transactions, current_prices, target_loss=3000.0, as_of_date=None, whole_shares=True):
+    """
+    Find unrealized stock losses in FIFO lots and select lots that reach a target loss.
+
+    Args:
+        transactions: DataFrame containing Symbol, Activity/Trade Date,
+            Quantity #, Price $, and Amount $ columns.
+        current_prices: Mapping of ticker to current price, a pandas Series indexed
+            by ticker, or a DataFrame with Ticker and CurrentPrice($) columns.
+        target_loss: Minimum unrealized loss amount to target. Defaults to $3,000.
+        as_of_date: Optional date cutoff. Transactions after this date are ignored.
+        whole_shares: If True, select whole shares for sale recommendations.
+
+    Returns:
+        DataFrame with recommended fractional or whole-share sales and their estimated
+        unrealized losses. If the available loss is less than target_loss, all loss
+        lots are returned and Total Loss is below the target.
+
+    This is a planning aid, not tax advice. It does not enforce wash-sale, short-term,
+    long-term, 2,000/3,000 deduction-cap, or brokerage-lot-selection rules.
+    """
+    required = {'Symbol', 'Activity/Trade Date', 'Quantity #', 'Price $', 'Amount $'}
+    missing = required.difference(transactions.columns)
+    if missing:
+        raise ValueError(f'Missing required columns: {sorted(missing)}')
+
+    target_loss = float(target_loss)
+    if target_loss < 0:
+        raise ValueError('target_loss must be non-negative')
+
+    if isinstance(current_prices, pd.DataFrame):
+        if 'Ticker' not in current_prices or 'CurrentPrice($)' not in current_prices:
+            raise ValueError("DataFrame current_prices needs 'Ticker' and 'CurrentPrice($)' columns")
+        price_map = dict(zip(
+            current_prices['Ticker'],
+            pd.to_numeric(current_prices['CurrentPrice($)'], errors='coerce'),
+        ))
+    elif isinstance(current_prices, pd.Series):
+        price_map = current_prices.astype(float).to_dict()
+    else:
+        price_map = dict(current_prices)
+
+    cutoff = pd.Timestamp(as_of_date).normalize() if as_of_date is not None else None
+    df = transactions.copy()
+    df['Activity/Trade Date'] = pd.to_datetime(df['Activity/Trade Date'], format='mixed', errors='coerce')
+    df = df.dropna(subset=['Activity/Trade Date', 'Symbol']).copy()
+    df['Symbol'] = df['Symbol'].astype(str).str.strip().str.upper()
+    df = df[df['Symbol'] != '']
+    if cutoff is not None:
+        df = df[df['Activity/Trade Date'] <= cutoff]
+
+    open_lots = []
+
+    for ticker, stock_txns in df.groupby('Symbol', sort=True):
+        lots = []
+        for _, txn in stock_txns.sort_values('Activity/Trade Date').iterrows():
+            activity = txn.get('Activity Type')
+            quantity_raw = pd.to_numeric(txn['Quantity #'], errors='coerce')
+            amount_raw = pd.to_numeric(txn['Amount $'], errors='coerce')
+            price_raw = pd.to_numeric(txn['Price $'], errors='coerce')
+
+            if pd.isna(quantity_raw) or pd.isna(amount_raw):
+                continue
+
+            if _is_buy_transaction(activity, amount_raw, quantity_raw):
+                quantity = abs(float(quantity_raw))
+                if quantity <= 0:
+                    continue
+
+                if pd.notna(price_raw) and float(price_raw) > 0:
+                    cost_per_share = float(price_raw)
+                else:
+                    cost_per_share = abs(float(amount_raw)) / quantity
+
+                lots.append({
+                    'Ticker': ticker,
+                    'Purchase Date': txn['Activity/Trade Date'],
+                    'Quantity': quantity,
+                    'Cost Per Share': cost_per_share,
+                })
+
+            elif _is_sell_transaction(activity, amount_raw, quantity_raw):
+                quantity_to_sell = abs(float(quantity_raw))
+
+                while quantity_to_sell > 1e-12 and lots:
+                    lot = lots[0]
+                    sold = min(quantity_to_sell, lot['Quantity'])
+                    lot['Quantity'] -= sold
+                    quantity_to_sell -= sold
+                    if lot['Quantity'] <= 1e-12:
+                        lots.pop(0)
+
+        current_price = pd.to_numeric(pd.Series([price_map.get(ticker)]), errors='coerce').iloc[0]
+        if pd.isna(current_price):
+            continue
+
+        for lot in lots:
+            quantity = float(lot['Quantity'])
+            loss_per_share = float(lot['Cost Per Share']) - float(current_price)
+            if quantity > 1e-12 and loss_per_share > 0:
+                open_lots.append({
+                    'Ticker': ticker,
+                    'Purchase Date': lot['Purchase Date'],
+                    'Shares Available': quantity,
+                    'Cost Per Share': float(lot['Cost Per Share']),
+                    'Current Price': float(current_price),
+                    'Loss Per Share': loss_per_share,
+                })
+
+    if not open_lots:
+        return pd.DataFrame(columns=[
+            'Ticker', 'Purchase Date', 'Shares to Sell', 'Cost Per Share',
+            'Current Price', 'Loss Per Share', 'Estimated Loss', 'Total Loss'
+        ])
+
+    candidates = pd.DataFrame(open_lots).sort_values(
+        ['Loss Per Share', 'Ticker', 'Purchase Date'],
+        ascending=[False, True, True],
+    ).reset_index(drop=True)
+
+    # Minimize the number of distinct stocks that can supply the target loss.
+    capacity_by_ticker = (
+        candidates.assign(
+            LotLoss=lambda frame: frame['Shares Available'] * frame['Loss Per Share']
+        )
+        .groupby('Ticker', as_index=True)['LotLoss']
+        .sum()
+        .astype(float)
+    )
+
+    tickers_by_capacity = sorted(
+        capacity_by_ticker.items(),
+        key=lambda item: (-item[1], item[0]),
+    )
+
+    selected_tickers = set()
+    if target_loss > 0:
+        from itertools import combinations
+
+        for stock_count in range(1, len(tickers_by_capacity) + 1):
+            feasible = []
+            for ticker_set in combinations([ticker for ticker, _ in tickers_by_capacity], stock_count):
+                available_loss = sum(float(capacity_by_ticker[ticker]) for ticker in ticker_set)
+                if available_loss + 1e-9 >= target_loss:
+                    feasible.append((available_loss, ticker_set))
+
+            if feasible:
+                _, selected_set = min(feasible, key=lambda item: item[0])
+                selected_tickers = set(selected_set)
+                break
+
+    # If no subset reaches the target, use every available ticker.
+    if not selected_tickers:
+        selected_tickers = set(capacity_by_ticker.index)
+
+    selected_candidates = candidates[candidates['Ticker'].isin(selected_tickers)].copy()
+
+    selections = []
+    accumulated_loss = 0.0
+    for _, candidate in selected_candidates.iterrows():
+        if accumulated_loss >= target_loss:
+            break
+
+        remaining_loss = target_loss - accumulated_loss
+        loss_per_share = float(candidate['Loss Per Share'])
+        shares_needed = remaining_loss / loss_per_share
+
+        if whole_shares:
+            shares_needed = np.ceil(shares_needed)
+
+        shares_to_sell = min(float(candidate['Shares Available']), shares_needed)
+        estimated_loss = shares_to_sell * loss_per_share
+        accumulated_loss += estimated_loss
+
+        selections.append({
+            'Ticker': candidate['Ticker'],
+            'Purchase Date': candidate['Purchase Date'],
+            'Shares to Sell': shares_to_sell,
+            'Cost Per Share': float(candidate['Cost Per Share']),
+            'Current Price': float(candidate['Current Price']),
+            'Loss Per Share': loss_per_share,
+            'Estimated Loss': estimated_loss,
+        })
+
+    result = pd.DataFrame(selections)
+    if not result.empty:
+        result['Total Loss'] = result['Estimated Loss'].sum()
+
+    return result

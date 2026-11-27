@@ -2,7 +2,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from utils import calculate_cost_basis_per_time, allocate_weekly_investment
+from utils import (
+    calculate_cost_basis_per_time,
+    allocate_weekly_investment,
+    find_worst_losses,
+)
 
 
 def test_weight_is_constant_per_stock_uses_first_transaction_date():
@@ -249,3 +253,79 @@ def test_allocate_weekly_investment_excludes_configured_tickers():
 
     assert 'A' not in allocation_df['Ticker'].values
     assert set(allocation_df['Ticker']) == {'B'}
+
+
+def test_find_worst_losses_reaches_target_with_worst_lots():
+    transactions = pd.DataFrame(
+        {
+            'Symbol': ['A', 'A', 'B', 'B'],
+            'Activity Type': ['Bought', 'Bought', 'Bought', 'Bought'],
+            'Quantity #': [10, 10, 20, 5],
+            'Price $': [100, 80, 50, 40],
+            'Amount $': [-1000, -800, -1000, -200],
+            'Activity/Trade Date': [
+                pd.Timestamp('2024-01-01'),
+                pd.Timestamp('2024-02-01'),
+                pd.Timestamp('2024-01-01'),
+                pd.Timestamp('2024-02-01'),
+            ],
+        }
+    )
+
+    result = find_worst_losses(
+        transactions,
+        {'A': 50, 'B': 50},
+        target_loss=300,
+        whole_shares=True,
+    )
+
+    assert result['Total Loss'].iloc[0] >= 300
+    assert set(result['Ticker']) == {'A'}
+
+
+def test_find_worst_losses_minimizes_distinct_stocks():
+    transactions = pd.DataFrame(
+        {
+            'Symbol': ['A', 'B', 'C'],
+            'Activity Type': ['Bought', 'Bought', 'Bought'],
+            'Quantity #': [10, 10, 10],
+            'Price $': [100, 100, 100],
+            'Amount $': [-1000, -1000, -1000],
+            'Activity/Trade Date': [
+                pd.Timestamp('2024-01-01'),
+                pd.Timestamp('2024-01-01'),
+                pd.Timestamp('2024-01-01'),
+            ],
+        }
+    )
+
+    result = find_worst_losses(
+        transactions,
+        {'A': 40, 'B': 70, 'C': 70},
+        target_loss=500,
+        whole_shares=True,
+    )
+
+    assert set(result['Ticker']) == {'A'}
+
+
+def test_find_worst_losses_accounts_for_existing_sales():
+    transactions = pd.DataFrame(
+        {
+            'Symbol': ['A', 'A'],
+            'Activity Type': ['Bought', 'Sold'],
+            'Quantity #': [10, -5],
+            'Price $': [100, 60],
+            'Amount $': [-1000, 300],
+            'Activity/Trade Date': [
+                pd.Timestamp('2024-01-01'),
+                pd.Timestamp('2024-06-01'),
+            ],
+        }
+    )
+
+    result = find_worst_losses(transactions, {'A': 50}, target_loss=300)
+
+    assert len(result) == 1
+    assert result.iloc[0]['Shares to Sell'] == 5
+    assert result.iloc[0]['Estimated Loss'] == 250

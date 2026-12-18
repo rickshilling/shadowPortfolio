@@ -103,7 +103,7 @@ def calculate_cost_basis_per_time(transactions, decay_rate=0.01, reference_date=
             - Total Dividend Payout: Total dividend cash received for the stock
             - Net Cost: Total buy cost - total sell proceeds
             - Total Shares: Total shares bought
-            - Days Held: Number of days from first to last transaction
+            - Days Held: Days from first to last transaction, with a minimum of one
             - Cost per Day: Net cost / days held
             - Weighted Cost per Day: Net cost with exponential decay weighting / days held
     """
@@ -183,9 +183,10 @@ def calculate_cost_basis_per_time(transactions, decay_rate=0.01, reference_date=
             last_date = stock_txns['Activity/Trade Date'].max()
             total_days = (last_date - first_date).days
 
-            if total_days > 0 and total_shares > 0:
-                cost_per_day = net_cost / total_days
-                weighted_cost_per_day = weighted_net_cost / total_days
+            if total_shares > 0:
+                days_held = max(total_days, 1)
+                cost_per_day = net_cost / days_held
+                weighted_cost_per_day = weighted_net_cost / days_held
 
                 results.append({
                     'Ticker': ticker,
@@ -194,7 +195,7 @@ def calculate_cost_basis_per_time(transactions, decay_rate=0.01, reference_date=
                     'Total Dividend Payout': total_dividend_payout,
                     'Net Cost': net_cost,
                     'Total Shares': total_shares,
-                    'Days Held': total_days,
+                    'Days Held': days_held,
                     'Cost per Day': cost_per_day,
                     'Weighted Cost per Day': weighted_cost_per_day
                 })
@@ -382,8 +383,8 @@ def allocate_weekly_investment(cost_basis_df, price_df, weekly_new_amount, trans
             last_date = stock_txns['Activity/Trade Date'].max()
             total_days = (last_date - first_date).days
 
-            if total_days > 0 and total_shares > 0:
-                weighted_cost_per_day = weighted_net_cost / total_days
+            if total_shares > 0:
+                weighted_cost_per_day = weighted_net_cost / max(total_days, 1)
             else:
                 weighted_cost_per_day = 0
         else:

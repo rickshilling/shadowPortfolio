@@ -42,6 +42,30 @@ def test_weight_is_constant_per_stock_uses_first_transaction_date():
     assert stock_a['Weighted Cost per Day'] == pytest.approx(expected_weighted_cost_per_day)
 
 
+def test_single_day_holding_is_included_with_one_day_denominator():
+    transactions = pd.DataFrame(
+        {
+            'Symbol': ['GCO'],
+            'Activity Type': ['Bought'],
+            'Quantity #': [2],
+            'Amount $': [-100.0],
+            'Price $': [50.0],
+            'Activity/Trade Date': [pd.Timestamp('2026-12-17')],
+        }
+    )
+
+    result = calculate_cost_basis_per_time(
+        transactions,
+        decay_rate=0,
+        reference_date=pd.Timestamp('2026-12-25'),
+    )
+
+    assert result['Ticker'].tolist() == ['GCO']
+    assert result.loc[0, 'Days Held'] == 1
+    assert result.loc[0, 'Cost per Day'] == pytest.approx(100.0)
+    assert result.loc[0, 'Weighted Cost per Day'] == pytest.approx(100.0)
+
+
 def test_sold_activity_counts_as_sales():
     transactions = pd.DataFrame(
         {

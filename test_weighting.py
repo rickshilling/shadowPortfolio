@@ -6,6 +6,7 @@ from utils import (
     calculate_cost_basis_per_time,
     allocate_weekly_investment,
     find_worst_losses,
+    get_shares_to_sell_from_losses,
 )
 
 
@@ -353,3 +354,79 @@ def test_find_worst_losses_accounts_for_existing_sales():
     assert len(result) == 1
     assert result.iloc[0]['Shares to Sell'] == 5
     assert result.iloc[0]['Estimated Loss'] == 250
+
+
+def test_get_shares_to_sell_from_losses_allocates_equal_sale_values():
+    transactions = {
+        'A': pd.DataFrame({
+            'Symbol': ['A', 'A'],
+            'Activity Type': ['Bought', 'Bought'],
+            'Quantity #': [10, 10],
+            'Price $': [100.0, 60.0],
+            'Amount $': [-1000.0, -600.0],
+            'Activity/Trade Date': ['2024-01-01', '2024-02-01'],
+        }),
+        'B': pd.DataFrame({
+            'Symbol': ['B'],
+            'Activity Type': ['Bought'],
+            'Quantity #': [10],
+            'Price $': [80.0],
+            'Amount $': [-800.0],
+            'Activity/Trade Date': ['2024-01-01'],
+        }),
+    }
+    aaii = pd.DataFrame({
+        'Ticker': ['A', 'B'],
+        'CurrentPrice($)': [50.0, 40.0],
+        'Market Value': [1000.0, 400.0],
+    })
+
+    result = get_shares_to_sell_from_losses(['A', 'B'], 100.0, aaii, transactions)
+
+    assert result['Ticker'].tolist() == ['A', 'B']
+    assert result['Sale Value'].tolist() == pytest.approx([50.0, 80.0])
+    assert result.loc[result['Ticker'] == 'A', 'Shares to Sell'].iloc[0] == pytest.approx(1.0)
+    assert result.loc[result['Ticker'] == 'B', 'Shares to Sell'].iloc[0] == pytest.approx(2.0)
+    assert result['Total Loss'].iloc[0] == pytest.approx(130.0)
+
+
+def test_get_shares_to_sell_from_losses_never_recommends_fractional_shares():
+    transactions = pd.DataFrame({
+        'Symbol': ['A'],
+        'Activity Type': ['Bought'],
+        'Quantity #': [1.7],
+        'Price $': [100.0],
+        'Amount $': [-170.0],
+        'Activity/Trade Date': ['2024-01-01'],
+    })
+    aaii = pd.DataFrame({
+        'Ticker': ['A'],
+        'CurrentPrice($)': [50.0],
+        'Market Value': [85.0],
+    })
+
+    result = get_shares_to_sell_from_losses(['A'], 50.0, aaii, transactions)
+
+    assert result['Shares to Sell'].tolist() == [1]
+    assert result['Estimated Loss'].iloc[0] == pytest.approx(50.0)
+
+
+def test_get_shares_to_sell_from_losses_uses_highest_remaining_basis_lot():
+    transactions = pd.DataFrame({
+        'Symbol': ['A', 'A', 'A'],
+        'Activity Type': ['Bought', 'Bought', 'Sold'],
+        'Quantity #': [2, 5, -1],
+        'Price $': [100.0, 80.0, 60.0],
+        'Amount $': [-200.0, -400.0, 60.0],
+        'Activity/Trade Date': ['2024-01-01', '2024-02-01', '2024-03-01'],
+    })
+    aaii = pd.DataFrame({
+        'Ticker': ['A'],
+        'CurrentPrice($)': [50.0],
+        'Market Value': [300.0],
+    })
+
+    result = get_shares_to_sell_from_losses(['A'], 50.0, aaii, transactions)
+
+    assert result['Shares to Sell'].iloc[0] == pytest.approx(1.0)
+    assert result['Estimated Loss'].iloc[0] == pytest.approx(50.0)

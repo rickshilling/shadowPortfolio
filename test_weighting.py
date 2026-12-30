@@ -7,6 +7,7 @@ from utils import (
     allocate_weekly_investment,
     find_worst_losses,
     get_shares_to_sell_from_losses,
+    find_and_get_shares_from_losses,
 )
 
 
@@ -430,3 +431,72 @@ def test_get_shares_to_sell_from_losses_uses_highest_remaining_basis_lot():
 
     assert result['Shares to Sell'].iloc[0] == pytest.approx(1.0)
     assert result['Estimated Loss'].iloc[0] == pytest.approx(50.0)
+
+
+def test_find_and_get_shares_from_losses_skips_excluded_and_recent_lots():
+    old_date = pd.Timestamp.now().normalize() - pd.Timedelta(days=45)
+    recent_date = pd.Timestamp.now().normalize() - pd.Timedelta(days=10)
+    transactions = {
+        'A': pd.DataFrame({
+            'Activity Type': ['Bought'],
+            'Quantity #': [10],
+            'Price $': [100.0],
+            'Amount $': [-1000.0],
+            'Activity/Trade Date': [old_date],
+        }),
+        'B': pd.DataFrame({
+            'Activity Type': ['Bought'],
+            'Quantity #': [10],
+            'Price $': [100.0],
+            'Amount $': [-1000.0],
+            'Activity/Trade Date': [old_date],
+        }),
+        'C': pd.DataFrame({
+            'Activity Type': ['Bought'],
+            'Quantity #': [10],
+            'Price $': [100.0],
+            'Amount $': [-1000.0],
+            'Activity/Trade Date': [recent_date],
+        }),
+    }
+    aaii = pd.DataFrame({
+        'Ticker': ['A', 'B', 'C'],
+        'CurrentPrice($)': [50.0, 60.0, 40.0],
+    })
+
+    result = find_and_get_shares_from_losses(['A'], 300.0, aaii, transactions)
+
+    assert result['Ticker'].tolist() == ['B']
+    assert result['Shares to Sell'].tolist() == [8]
+    assert result['Estimated Loss'].tolist() == pytest.approx([320.0])
+    assert result['Total Loss'].iloc[0] == pytest.approx(320.0)
+
+
+def test_find_and_get_shares_from_losses_uses_highest_basis_transaction_first():
+    old_date = pd.Timestamp.now().normalize() - pd.Timedelta(days=45)
+    transactions = {
+        'A': pd.DataFrame({
+            'Activity Type': ['Bought'],
+            'Quantity #': [1],
+            'Price $': [120.0],
+            'Amount $': [-120.0],
+            'Activity/Trade Date': [old_date],
+        }),
+        'B': pd.DataFrame({
+            'Activity Type': ['Bought'],
+            'Quantity #': [10],
+            'Price $': [100.0],
+            'Amount $': [-1000.0],
+            'Activity/Trade Date': [old_date],
+        }),
+    }
+    aaii = pd.DataFrame({
+        'Ticker': ['A', 'B'],
+        'CurrentPrice($)': [80.0, 50.0],
+    })
+
+    result = find_and_get_shares_from_losses([], 30.0, aaii, transactions)
+
+    assert result['Ticker'].tolist() == ['A']
+    assert result['Shares to Sell'].tolist() == [1]
+    assert result['Estimated Loss'].tolist() == pytest.approx([40.0])

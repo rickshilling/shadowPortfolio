@@ -871,3 +871,188 @@ def get_shares_to_sell_from_losses(excluded_tickers, loss_amount, aaii_df, stock
         return empty_result
     result['Total Loss'] = total_loss
     return result
+
+
+def find_and_get_shares_from_losses(excluded_tickers, loss_amount, aaii_df, stock_transactions):
+    """Greedily recommend shares from AAII holdings with older unrealized-loss lots.
+
+    Only tickers present in ``aaii_df`` and absent from ``excluded_tickers`` are
+    considered. A buy lot is eligible only when its purchase date is more than
+    30 days before today. Sales reduce open lots FIFO; eligible loss lots are
+    then selected from tickers with the largest available loss until the target
+    is reached or no eligible shares remain. Recommendations use whole shares.
+
+    Args:
+        excluded_tickers: Tickers to omit from consideration.
+        loss_amount: Desired aggregate realized loss in dollars (non-negative).
+        aaii_df: Holdings/market data with a Ticker column and a current-price
+            column (CurrentPrice($), Current Price, or Price $). If no price is
+            available, a recognized market-value column may be used to infer it.
+        stock_transactions: Transaction DataFrame or mapping of ticker to its
+            transaction DataFrame. Transactions need Quantity #, Amount $, and
+            Activity/Trade Date; Price $ is optional.
+
+    Returns:
+        DataFrame with Ticker, Shares to Sell, Sale Value, Estimated Loss, and
+        Total Loss columns. If available losses are below loss_amount, all
+        eligible shares are selected and Total Loss reflects the shortfall.
+    """
+    loss_amount = float(loss_amount)
+    if not np.isfinite(loss_amount) or loss_amount < 0:
+        raise ValueError('loss_amount must be a finite non-negative number')
+
+    result_columns = [
+        'Ticker', 'Shares to Sell', 'Sale Value', 'Estimated Loss', 'Total Loss'
+    ]
+    empty_result = pd.DataFrame(columns=result_columns)
+    if loss_amount == 0:
+        return empty_result
+    if 'Ticker' not in aaii_df.columns:
+        raise ValueError("aaii_df must contain a 'Ticker' column")
+
+    price_column = next((column for column in (
+        'CurrentPrice($)', 'Current Price', 'Price $'
+    ) if column in aaii_df.columns), None)
+    market_value_column = next((column for column in (
+        'Market Value', 'Market Value($)', 'MarketValue($)'
+    ) if column in aaii_df.columns), None)
+    if price_column is None and market_value_column is None:
+        raise ValueError('aaii_df must contain a current-price or market-value column')
+
+    excluded = {
+        str(ticker).strip().upper()
+        for ticker in (excluded_tickers if excluded_tickers is not None else [])
+        if pd.notna(ticker) and str(ticker).strip()
+    }
+    holdings = aaii_df.copy()
+    holdings['_ticker_key'] = holdings['Ticker'].astype(str).str.strip().str.upper()
+    holdings = holdings[
+        holdings['_ticker_key'].ne('') & ~holdings['_ticker_key'].isin(excluded)
+    ].drop_duplicates('_ticker_key', keep='last').set_index('_ticker_key')
+    if holdings.empty:
+        return empty_result
+
+    if isinstance(stock_transactions, pd.DataFrame):
+        if 'Symbol' not in stock_transactions.columns:
+            raise ValueError("stock_transactions must contain a 'Symbol' column")
+        transactions_by_ticker = {
+            str(ticker).strip().upper(): group.copy()
+            for ticker, group in stock_transactions.groupby('Symbol', dropna=True)
+        }
+    else:
+        transactions_by_ticker = {
+            str(ticker).strip().upper(): frame.copy()
+            for ticker, frame in stock_transactions.items()
+            if isinstance(frame, pd.DataFrame)
+        }
+
+    cutoff_date = pd.Timestamp.now().normalize() - pd.Timedelta(days=30)
+    eligible_lots = []
+    for ticker, holding in holdings.iterrows():
+        txns = transactions_by_ticker.get(ticker, pd.DataFrame()).copy()
+        if txns.empty:
+            continue
+
+        required_columns = {'Quantity #', 'Amount $', 'Activity/Trade Date'}
+        missing = required_columns.difference(txns.columns)
+        if missing:
+            raise ValueError(f'Missing transaction columns: {sorted(missing)}')
+        txns['_sort_date'] = pd.to_datetime(
+            txns['Activity/Trade Date'], format='mixed', errors='coerce'
+        )
+        txns = txns.sort_values('_sort_date', kind='stable', na_position='first')
+
+        lots = []
+        for _, txn in txns.iterrows():
+            quantity = pd.to_numeric(txn['Quantity #'], errors='coerce')
+            amount = pd.to_numeric(txn['Amount $'], errors='coerce')
+            if pd.isna(quantity) or pd.isna(amount):
+                continue
+
+            activity = txn.get('Activity Type')
+            if _is_buy_transaction(activity, amount, quantity):
+                shares = abs(float(quantity))
+                if shares <= 0:
+                    continue
+                price = pd.to_numeric(txn.get('Price $'), errors='coerce')
+                cost_per_share = (
+                    float(price) if pd.notna(price) and float(price) > 0
+                    else abs(float(amount)) / shares
+                )
+                lots.append({
+                    'shares': shares,
+                    'cost': cost_per_share,
+                    'purchase_date': txn['_sort_date'],
+                })
+            elif _is_sell_transaction(activity, amount, quantity):
+                shares_to_remove = abs(float(quantity))
+                while shares_to_remove > 1e-12 and lots:
+                    removed = min(shares_to_remove, lots[0]['shares'])
+                    lots[0]['shares'] -= removed
+                    shares_to_remove -= removed
+                    if lots[0]['shares'] <= 1e-12:
+                        lots.pop(0)
+
+        open_shares = sum(lot['shares'] for lot in lots)
+        current_price = (
+            pd.to_numeric(holding[price_column], errors='coerce')
+            if price_column is not None else np.nan
+        )
+        market_value = (
+            pd.to_numeric(holding[market_value_column], errors='coerce')
+            if market_value_column is not None else np.nan
+        )
+        if (pd.isna(current_price) or current_price <= 0) and pd.notna(market_value) and open_shares > 0:
+            current_price = float(market_value) / open_shares
+        if pd.isna(current_price) or current_price <= 0:
+            continue
+
+        eligible_loss_lots = []
+        for lot in lots:
+            purchase_date = lot['purchase_date']
+            if pd.isna(purchase_date) or purchase_date.normalize() >= cutoff_date:
+                continue
+            if lot['cost'] <= float(current_price):
+                continue
+            whole_shares = int(np.floor(lot['shares'] + 1e-12))
+            if whole_shares > 0:
+                eligible_loss_lots.append({
+                    'shares': whole_shares,
+                    'cost_per_share': lot['cost'],
+                    'loss_per_share': lot['cost'] - float(current_price),
+                    'sale_price': float(current_price),
+                })
+
+        eligible_lots.extend(
+            (ticker, lot) for lot in eligible_loss_lots if lot['loss_per_share'] > 0
+        )
+
+    # Prefer the highest-basis transaction lots across all eligible tickers.
+    eligible_lots.sort(key=lambda item: (-item[1]['cost_per_share'], item[0]))
+    selections_by_ticker = {}
+    total_loss = 0.0
+    for ticker, lot in eligible_lots:
+        if total_loss >= loss_amount:
+            break
+        remaining_loss = loss_amount - total_loss
+        shares_needed = int(np.ceil(remaining_loss / lot['loss_per_share']))
+        shares = min(lot['shares'], shares_needed)
+        estimated_loss = shares * lot['loss_per_share']
+        if ticker not in selections_by_ticker:
+            selections_by_ticker[ticker] = {
+                'Ticker': ticker,
+                'Shares to Sell': 0,
+                'Sale Value': 0.0,
+                'Estimated Loss': 0.0,
+            }
+        selection = selections_by_ticker[ticker]
+        selection['Shares to Sell'] += shares
+        selection['Sale Value'] += shares * lot['sale_price']
+        selection['Estimated Loss'] += estimated_loss
+        total_loss += estimated_loss
+
+    result = pd.DataFrame(selections_by_ticker.values())
+    if result.empty:
+        return empty_result
+    result['Total Loss'] = total_loss
+    return result[result_columns]
